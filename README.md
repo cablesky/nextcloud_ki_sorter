@@ -97,19 +97,34 @@ Für Unraid liegt die vorgefertigte Template-Datei [`unraid-template.xml`](file:
 
 ---
 
-## 🧪 Manuelles Testen
+## 🧪 Manuelles Testen & Bestands-Indizierung
 
-Du kannst eine Datei auch manuell ohne Nextcloud-Workflow über die Kommandozeile testen:
+Du kannst eine Datei oder die Bestands-Indizierung auch direkt testen:
 
 ```bash
-# Per CLI im Container:
+# Bestehende Dokumente unter TARGET_ROOT_FOLDER einmalig/inkrementell für Duplikatserkennung indizieren:
+python main.py --reindex
+
+# Oder per HTTP API:
+curl -X POST "http://localhost:8000/reindex?sync=true"
+
+# Einzelne Datei per CLI testen:
 python main.py --file "/Posteingang/meine_test_rechnung.pdf" --user "hermes"
 
-# Oder per cURL HTTP Request:
-curl -X POST http://localhost:8000/process \
+# Oder per cURL HTTP Request (?sync=true wartet auf das Ergebnis trotz ASYNC_PROCESSING=true):
+curl -X POST "http://localhost:8000/process?sync=true" \
      -H "Content-Type: application/json" \
      -d '{"file_path": "Posteingang/meine_test_rechnung.pdf", "user": "hermes"}'
 ```
+
+---
+
+## 🔁 Duplikatserkennung, PostgreSQL & Redis
+
+Die Duplikatserkennung arbeitet vierstufig (`raw_sha256` → `text_sha256` → Embedding-Kandidatensuche → KI-Verifikation auf Datum/Rechnungsnummer/Betrag).
+
+- **PostgreSQL (empfohlen bei bestehendem Server):** Lege eine eigene Datenbank (z. B. `ki_sorter`) an und setze `DATABASE_URL=postgresql://ki_sorter:PASSWORT@postgres:5432/ki_sorter`. Ist `DATABASE_URL` leer, wird automatisch SQLite unter `DUPLICATE_DB_PATH` verwendet.
+- **Redis (optional):** Setze `REDIS_URL=redis://redis:6379/0` für Webhook-Entprellung (verhindert Doppel-Trigger) und persistenten Ordner-Cache.
 
 ---
 

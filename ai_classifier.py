@@ -4,7 +4,7 @@ import abc
 import json
 import logging
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 from pydantic import BaseModel, Field
 from config import Config
 
@@ -68,6 +68,17 @@ class ClassificationResult(BaseModel):
             self.fallback_folder = sanitize_target_folder(parent_dir)
         return self
 
+class DuplicateCheckResult(BaseModel):
+    is_duplicate: bool = Field(
+        default=False,
+        description="True nur dann, wenn beide Texte offensichtlich dasselbe Dokument darstellen (z. B. erneuter Scan)."
+    )
+    reasoning: str = Field(
+        default="",
+        description="Kurze Begründung für die Duplikat-Entscheidung."
+    )
+
+
 class BaseAIClassifier(abc.ABC):
     """Abstrakte Basisklasse für KI-Dokumenten-Klassifizierer."""
 
@@ -79,6 +90,42 @@ class BaseAIClassifier(abc.ABC):
         folder_structure: Dict[str, List[str]]
     ) -> ClassificationResult:
         pass
+
+    def get_embedding(self, text: str) -> Optional[List[float]]:
+        """Erstellt einen Embedding-Vektor für den Dokumententext (optional je Provider)."""
+        return None
+
+    @abc.abstractmethod
+    def verify_duplicate(
+        self,
+        new_text: str,
+        candidate_text: str,
+        candidate_path: str,
+    ) -> DuplicateCheckResult:
+        """Prüft semantisch, ob zwei ähnliche Texte dasselbe Dokument (z. B. Zweitscan) sind."""
+        pass
+
+    def _build_duplicate_prompt(self, new_text: str, candidate_text: str, candidate_path: str) -> str:
+        return f"""
+Prüfe, ob das NEUE Dokument ein echtes Duplikat (z. B. erneuter Scan oder Kopie mit leichten OCR-Abweichungen) des BESTEHENDEN Dokuments '{candidate_path}' ist.
+
+WICHTIGE REGELN (sehr streng!):
+- Gib 'is_duplicate': true NUR dann zurück, wenn es sich um EXAKT DASSELBE Dokument handelt (z. B. gleicher Vorgang, gleiches Datum, gleiche Rechnungs-/Belegnummer, gleicher Betrag, nur leichte OCR-/Formatierungsunterschiede).
+- Gib 'is_duplicate': false zurück, wenn es eine neue/andere Rechnung, Mahnung, ein Folgeschreiben oder ein Kontoauszug mit abweichendem Datum, Zeitraum, Rechnungsnummer, Aktenzeichen oder Betrag ist!
+- Im Zweifel immer 'is_duplicate': false wählen.
+
+NEUES DOKUMENT:
+---
+{new_text[:3500]}
+---
+
+BESTEHENDES DOKUMENT ({candidate_path}):
+---
+{candidate_text[:3500]}
+---
+
+Antworte als JSON mit Feldern 'is_duplicate' (boolean) und 'reasoning' (string).
+"""
 
     def _build_folder_overview(self, folder_structure: Dict[str, List[str]]) -> str:
         folder_overview_lines = []
@@ -179,6 +226,66 @@ class GeminiClassifier(BaseAIClassifier):
                     reasoning=f"Fehler bei Gemini-Klassifizierung: {str(e)}"
                 ).sanitize(current_filename)
 
+    def get_embedding(self, text: str) -> Optional[List[float]]:
+        if not text or not text.strip():
+            return None
+        import time
+        from google.genai import types
+
+        # Kompakter Ausschnitt (~750-900 Tokens) schont das Free-Tier-TPM-Limit (30.000 Tokens/Min)
+        snippet = text[:3000]
+        max_retries = 4
+
+        for attempt in range(1, max_retries + 1):
+            try:
+                response = self.client.models.embed_content(
+                    model=Config.GEMINI_EMBEDDING_MODEL,
+                    contents=snippet,
+                    config=types.EmbedContentConfig(output_dimensionality=Config.EMBEDDING_DIM),
+                )
+                if response.embeddings and response.embeddings[0].values:
+                    return list(response.embeddings[0].values)
+                return None
+            except Exception as exc:
+                err_str = str(exc)
+                if ("429" in err_str or "RESOURCE_EXHAUSTED" in err_str or "503" in err_str or "UNAVAILABLE" in err_str) and attempt < max_retries:
+                    delay_match = re.search(r"retry in (\d+(?:\.\d+)?)s|retryDelay['\"]?:\s*['\"]?(\d+)s", err_str, re.IGNORECASE)
+                    wait_sec = float(delay_match.group(1) or delay_match.group(2)) + 2.0 if delay_match else float(15 * attempt)
+                    wait_sec = min(max(wait_sec, 5.0), 65.0)
+                    logger.warning(
+                        f"Gemini Embedding Rate-Limit ({Config.GEMINI_EMBEDDING_MODEL}, Versuch {attempt}/{max_retries}). "
+                        f"Warte {wait_sec:.1f}s..."
+                    )
+                    time.sleep(wait_sec)
+                    continue
+                logger.warning(f"Gemini Embedding fehlgeschlagen ({Config.GEMINI_EMBEDDING_MODEL}): {exc}")
+                return None
+        return None
+
+    def verify_duplicate(
+        self,
+        new_text: str,
+        candidate_text: str,
+        candidate_path: str,
+    ) -> DuplicateCheckResult:
+        from google.genai import types
+        prompt = self._build_duplicate_prompt(new_text, candidate_text, candidate_path)
+        try:
+            response = self.client.models.generate_content(
+                model=self.model,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=DuplicateCheckResult,
+                    temperature=0.0,
+                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+                ),
+            )
+            return DuplicateCheckResult.model_validate_json(response.text)
+        except Exception as exc:
+            logger.warning(f"Gemini Duplikat-Verifikation fehlgeschlagen: {exc}")
+            return DuplicateCheckResult(is_duplicate=False, reasoning=f"Verifikationsfehler: {exc}")
+
 class OllamaClassifier(BaseAIClassifier):
     """Modul zur Dokumenten-Klassifizierung mittels lokaler Ollama-Instanz."""
 
@@ -278,6 +385,96 @@ class OllamaClassifier(BaseAIClassifier):
                 suggested_filename=current_filename,
                 reasoning=f"Fehler bei Ollama-Klassifizierung: {str(e)}"
             ).sanitize(current_filename)
+
+    def get_embedding(self, text: str) -> Optional[List[float]]:
+        if not text or not text.strip():
+            return None
+        import requests
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        snippet = text[:6000]
+        try:
+            res = requests.post(
+                f"{self.base_url}/api/embed",
+                json={"model": Config.OLLAMA_EMBEDDING_MODEL, "input": snippet},
+                headers=headers,
+                timeout=Config.OLLAMA_TIMEOUT,
+            )
+            if res.status_code == 404:
+                # Fallback für ältere Ollama-Versionen
+                res = requests.post(
+                    f"{self.base_url}/api/embeddings",
+                    json={"model": Config.OLLAMA_EMBEDDING_MODEL, "prompt": snippet},
+                    headers=headers,
+                    timeout=Config.OLLAMA_TIMEOUT,
+                )
+            if res.status_code != 200:
+                logger.warning(f"Ollama Embedding fehlgeschlagen ({res.status_code}): {res.text}")
+                return None
+
+            data = res.json()
+            if isinstance(data.get("embeddings"), list) and data["embeddings"]:
+                return [float(x) for x in data["embeddings"][0]]
+            if isinstance(data.get("embedding"), list) and data["embedding"]:
+                return [float(x) for x in data["embedding"]]
+        except Exception as exc:
+            logger.warning(f"Ollama Embedding Exception: {exc}")
+        return None
+
+    def verify_duplicate(
+        self,
+        new_text: str,
+        candidate_text: str,
+        candidate_path: str,
+    ) -> DuplicateCheckResult:
+        import requests
+        prompt = self._build_duplicate_prompt(new_text, candidate_text, candidate_path)
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        payload = {
+            "model": self.model,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Du prüfst Dokument-Duplikate. Antworte AUSSCHLIESSLICH mit JSON: {\"is_duplicate\": bool, \"reasoning\": string}.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            "format": DuplicateCheckResult.model_json_schema(),
+            "stream": False,
+            "options": {"temperature": 0.0, "num_predict": 150},
+        }
+        try:
+            res = requests.post(
+                f"{self.base_url}/api/chat",
+                json=payload,
+                headers=headers,
+                timeout=Config.OLLAMA_TIMEOUT,
+            )
+            if res.status_code == 400 and "format" in res.text.lower():
+                payload["format"] = "json"
+                res = requests.post(f"{self.base_url}/api/chat", json=payload, headers=headers, timeout=Config.OLLAMA_TIMEOUT)
+            if res.status_code != 200:
+                return DuplicateCheckResult(is_duplicate=False, reasoning=f"Ollama Status {res.status_code}")
+
+            content = res.json().get("message", {}).get("content", "").strip()
+            if content.startswith("```"):
+                content = content.strip("`").removeprefix("json").strip()
+            try:
+                return DuplicateCheckResult.model_validate_json(content)
+            except Exception:
+                data = json.loads(content)
+                return DuplicateCheckResult(
+                    is_duplicate=bool(data.get("is_duplicate", False)),
+                    reasoning=str(data.get("reasoning", "")),
+                )
+        except Exception as exc:
+            logger.warning(f"Ollama Duplikat-Verifikation fehlgeschlagen: {exc}")
+            return DuplicateCheckResult(is_duplicate=False, reasoning=f"Verifikationsfehler: {exc}")
 
 def get_ai_classifier() -> BaseAIClassifier:
     """Factory-Funktion zur Auswahl des konfigurierten KI-Classifiers."""

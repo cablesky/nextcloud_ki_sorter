@@ -18,7 +18,7 @@ class OCRProcessor:
             for page in reader.pages:
                 text = page.extract_text()
                 if text:
-                    extracted_pages.append(text)
+                    extracted_pages.append(text.replace("\x00", ""))
             return "\n".join(extracted_pages).strip()
         except Exception as e:
             logger.error(f"Fehler beim Lesen des Textes aus {pdf_path}: {e}")

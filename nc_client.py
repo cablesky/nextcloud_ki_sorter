@@ -1,19 +1,20 @@
 import os
-import time
 import logging
-from typing import List, Dict, Tuple, Optional
+import urllib.parse
+import xml.etree.ElementTree as ET
+from urllib.parse import unquote
+from typing import Any, List, Dict, Tuple, Optional
 import requests
 from requests.auth import HTTPBasicAuth
 from config import Config
+from cache import CacheService
 
 logger = logging.getLogger("nc_client")
 
-import urllib.parse
-
 class NextcloudClient:
     """WebDAV Client für Nextcloud zum Herunterladen, Verschieben und Durchsuchen von Ordnern."""
-    
-    _folder_cache: Dict[str, Tuple[float, Dict[str, List[str]]]] = {}
+
+    _FOLDER_CACHE_PREFIX = "ki_sorter:folder_structure:"
 
     def __init__(self, user: str = None, password: str = None):
         # Für Team-Ordner / Group Folders wird stets der konfigurierte Service-Account (App-Passwort) genutzt
@@ -24,8 +25,8 @@ class NextcloudClient:
 
     @classmethod
     def invalidate_cache(cls):
-        """Leert den globalen Ordnerstruktur-Cache."""
-        cls._folder_cache.clear()
+        """Leert den globalen Ordnerstruktur-Cache (Redis + In-Memory)."""
+        CacheService.get_instance().delete_prefix(cls._FOLDER_CACHE_PREFIX)
         logger.debug("Ordnerstruktur-Cache wurde geleert.")
 
     @staticmethod
@@ -84,10 +85,36 @@ class NextcloudClient:
         """Prüft per WebDAV PROPFIND, ob eine Datei oder ein Ordner in Nextcloud existiert."""
         url = self._full_url(nc_path)
         try:
-            res = requests.request("PROPFIND", url, auth=self.auth, headers={"Depth": "0"})
+            res = requests.request("PROPFIND", url, auth=self.auth, headers={"Depth": "0"}, timeout=15)
             return res.status_code == 207
         except Exception:
             return False
+
+    def get_file_etag(self, nc_path: str) -> Optional[str]:
+        """Liest den aktuellen WebDAV ETag einer Datei aus."""
+        url = self._full_url(nc_path)
+        body = """<?xml version="1.0" encoding="utf-8" ?>
+        <D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"""
+        try:
+            res = requests.request("PROPFIND", url, auth=self.auth, headers={"Depth": "0"}, data=body, timeout=15)
+            if res.status_code != 207:
+                return None
+            tree = ET.fromstring(res.content)
+            etag_node = tree.find(".//{DAV:}getetag")
+            if etag_node is not None and etag_node.text:
+                return etag_node.text.strip('"')
+        except Exception:
+            pass
+        return None
+
+    def delete_file(self, nc_path: str) -> bool:
+        """Löscht eine Datei in Nextcloud per WebDAV DELETE."""
+        url = self._full_url(nc_path)
+        logger.info(f"Lösche Datei in Nextcloud: {nc_path}")
+        response = requests.request("DELETE", url, auth=self.auth, timeout=15)
+        if response.status_code not in (200, 204):
+            raise Exception(f"Fehler beim Löschen ({response.status_code}): {response.text}")
+        return True
 
     def resolve_filename_collision(self, target_nc_path: str) -> str:
         """Falls im Zielpfad bereits eine Datei existiert, wird ein Suffix (_1, _2, ...) angehängt."""
@@ -182,89 +209,122 @@ class NextcloudClient:
         if created_any:
             self.invalidate_cache()
 
+    def _propfind_children(self, current_path: str) -> List[Dict[str, Any]]:
+        """Liest direkte Kind-Einträge (Ordner und Dateien inkl. ETag/Größe) per WebDAV PROPFIND Depth:1."""
+        url = self._full_url(current_path)
+        headers = {"Depth": "1"}
+        body = """<?xml version="1.0" encoding="utf-8" ?>
+        <D:propfind xmlns:D="DAV:">
+            <D:prop>
+                <D:resourcetype/>
+                <D:displayname/>
+                <D:getetag/>
+                <D:getcontentlength/>
+            </D:prop>
+        </D:propfind>"""
+
+        entries: List[Dict[str, Any]] = []
+        res = requests.request("PROPFIND", url, auth=self.auth, headers=headers, data=body, timeout=15)
+        if res.status_code != 207:
+            logger.warning(f"Konnte Ordner {current_path} nicht auslesen (Status {res.status_code})")
+            return entries
+
+        tree = ET.fromstring(res.content)
+        for response_node in tree.findall("{DAV:}response"):
+            href_node = response_node.find("{DAV:}href")
+            if href_node is None or not href_node.text:
+                continue
+            decoded_href = unquote(href_node.text)
+
+            is_dir = False
+            etag: Optional[str] = None
+            size: Optional[int] = None
+
+            propstat = response_node.find("{DAV:}propstat")
+            if propstat is not None:
+                prop = propstat.find("{DAV:}prop")
+                if prop is not None:
+                    res_type = prop.find("{DAV:}resourcetype")
+                    if res_type is not None and res_type.find("{DAV:}collection") is not None:
+                        is_dir = True
+                    etag_node = prop.find("{DAV:}getetag")
+                    if etag_node is not None and etag_node.text:
+                        etag = etag_node.text.strip('"')
+                    size_node = prop.find("{DAV:}getcontentlength")
+                    if size_node is not None and size_node.text and size_node.text.isdigit():
+                        size = int(size_node.text)
+
+            if "/remote.php/dav/files/" in decoded_href:
+                after_dav = decoded_href.split("/remote.php/dav/files/", 1)[-1]
+                parts = after_dav.strip("/").split("/", 1)
+                rel_path = "/" + parts[1] if len(parts) > 1 else "/"
+            else:
+                rel_path = decoded_href
+
+            if rel_path.strip("/") == current_path.strip("/"):
+                continue  # Eigener Ordner
+
+            entries.append({
+                "path": rel_path,
+                "name": os.path.basename(rel_path),
+                "is_dir": is_dir,
+                "etag": etag,
+                "size": size,
+            })
+        return entries
+
     def get_folder_structure_and_samples(self, root_nc_path: str = None) -> Dict[str, List[str]]:
         """
         Scannt die Ordnerstruktur unter root_nc_path (z. B. /Dokumente)
         und gibt ein Dictionary zurück: { "Ordnerpfad": ["Beispieldatei1.pdf", "Beispieldatei2.pdf"] }
-        Verwendet einen TTL-Cache zur Performance-Optimierung.
+        Verwendet Redis/In-Memory TTL-Cache zur Performance-Optimierung.
         """
         root_path = root_nc_path or Config.TARGET_ROOT_FOLDER
-        now = time.time()
+        cache = CacheService.get_instance()
+        cache_key = f"{self._FOLDER_CACHE_PREFIX}{self.user}:{root_path.strip('/')}"
 
-        # Cache-Prüfung
-        if root_path in NextcloudClient._folder_cache:
-            ts, cached_data = NextcloudClient._folder_cache[root_path]
-            if (now - ts) < Config.FOLDER_CACHE_TTL:
-                logger.info(f"Verwende gecachte Ordnerstruktur für '{root_path}' (Gültigkeit: {Config.FOLDER_CACHE_TTL}s).")
-                return cached_data
+        cached_data = cache.get_json(cache_key)
+        if cached_data is not None:
+            logger.info(f"Verwende gecachte Ordnerstruktur für '{root_path}' (TTL: {Config.FOLDER_CACHE_TTL}s).")
+            return cached_data
 
         structure: Dict[str, List[str]] = {}
-        
+
         def _scan(current_path: str):
-            url = self._full_url(current_path)
-            headers = {"Depth": "1"}
-            body = """<?xml version="1.0" encoding="utf-8" ?>
-            <D:propfind xmlns:D="DAV:">
-                <D:prop>
-                    <D:resourcetype/>
-                    <D:displayname/>
-                </D:prop>
-            </D:propfind>"""
-            
             try:
-                res = requests.request("PROPFIND", url, auth=self.auth, headers=headers, data=body, timeout=15)
-                if res.status_code != 207:
-                    logger.warning(f"Konnte Ordner {current_path} nicht auslesen (Status {res.status_code})")
-                    return
-
-                import xml.etree.ElementTree as ET
-                tree = ET.fromstring(res.content)
-                
-                subfolders = []
-                files = []
-                
-                for response_node in tree.findall("{DAV:}response"):
-                    href_node = response_node.find("{DAV:}href")
-                    if href_node is None or not href_node.text:
-                        continue
-                    href = href_node.text
-                    from urllib.parse import unquote
-                    decoded_href = unquote(href)
-                    
-                    is_dir = False
-                    propstat = response_node.find("{DAV:}propstat")
-                    if propstat is not None:
-                        prop = propstat.find("{DAV:}prop")
-                        if prop is not None:
-                            res_type = prop.find("{DAV:}resourcetype")
-                            if res_type is not None and res_type.find("{DAV:}collection") is not None:
-                                is_dir = True
-
-                    if "/remote.php/dav/files/" in decoded_href:
-                        after_dav = decoded_href.split("/remote.php/dav/files/", 1)[-1]
-                        parts = after_dav.strip("/").split("/", 1)
-                        rel_path = "/" + parts[1] if len(parts) > 1 else "/"
-                    else:
-                        rel_path = decoded_href
-
-                    if rel_path.strip("/") == current_path.strip("/"):
-                        continue # Eigener Ordner
-
-                    if is_dir:
-                        subfolders.append(rel_path)
-                    else:
-                        filename = os.path.basename(rel_path)
-                        files.append(filename)
-
-                structure[current_path] = files[:5] # Bis zu 5 Beispieldateien merken
-                
+                entries = self._propfind_children(current_path)
+                subfolders = [e["path"] for e in entries if e["is_dir"]]
+                files = [e["name"] for e in entries if not e["is_dir"]]
+                structure[current_path] = files[:5]  # Bis zu 5 Beispieldateien merken
                 for sf in subfolders:
                     _scan(sf)
-
             except Exception as scan_err:
                 logger.error(f"Fehler beim Scannen des Ordners {current_path}: {scan_err}")
 
         _scan(root_path)
-        NextcloudClient._folder_cache[root_path] = (now, structure)
+        cache.set_json(cache_key, structure, ttl=Config.FOLDER_CACHE_TTL)
         return structure
+
+    def list_all_pdfs(self, root_nc_path: str = None) -> List[Dict[str, Any]]:
+        """Listet rekursiv alle PDF-Dateien unter root_nc_path inkl. Pfad, ETag und Dateigröße auf."""
+        root_path = root_nc_path or Config.TARGET_ROOT_FOLDER
+        pdfs: List[Dict[str, Any]] = []
+
+        def _scan(current_path: str):
+            try:
+                entries = self._propfind_children(current_path)
+                for entry in entries:
+                    if entry["is_dir"]:
+                        _scan(entry["path"])
+                    elif entry["name"].lower().endswith(".pdf"):
+                        pdfs.append({
+                            "path": entry["path"].strip("/"),
+                            "etag": entry["etag"],
+                            "size": entry["size"],
+                        })
+            except Exception as scan_err:
+                logger.error(f"Fehler beim PDF-Scan von {current_path}: {scan_err}")
+
+        _scan(root_path)
+        return pdfs
 

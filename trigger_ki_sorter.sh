@@ -17,7 +17,7 @@ USER_NAME="$2"
 # Debug Log für Nachvollziehbarkeit schreiben
 echo "$(date) - Trigger aufgerufen mit: FILE_PATH='$FILE_PATH', USER_NAME='$USER_NAME'" >> /tmp/trigger_debug.log
 
-SORTER_URL="${SORTER_URL:-http://192.168.178.88:8017/process}"
+SORTER_URL="${SORTER_URL:-http://192.168.178.88:8000/process}"
 INBOX_FOLDER=$(echo "${INBOX_FOLDER:-Posteingang}" | sed -E 's#^/+##')
 
 if [ -z "$FILE_PATH" ]; then

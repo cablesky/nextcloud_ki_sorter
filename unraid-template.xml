@@ -9,7 +9,7 @@
   <Privileged>false</Privileged>
   <Support/>
   <Project/>
-  <Overview>Automatisierte OCR-Verarbeitung (ocrmypdf) und Google Gemini KI-Dokumentensortierung für Nextcloud per WebDAV.</Overview>
+  <Overview>Automatisierte OCR-Verarbeitung (ocrmypdf), 4-Stufen-Duplikatserkennung (Hash, Embeddings &amp; KI-Verifikation) und KI-Dokumentensortierung für Nextcloud per WebDAV.</Overview>
   <Category>Tools: Productivity:</Category>
   <WebUI>http://[IP]:[PORT:8000]/</WebUI>
   <TemplateURL/>
@@ -22,17 +22,30 @@
   <DonateLink/>
   <Requires/>
   <Config Name="Webhooks Port" Target="8000" Default="8000" Mode="tcp" Description="HTTP Webhook Port für Nextcloud Workflow Callbacks" Type="Port" Display="always" Required="true" Mask="false">8000</Config>
+  <Config Name="Appdata (SQLite-Fallback)" Target="/app/data" Default="/mnt/user/appdata/nextcloud-ki-sorter" Mode="rw" Description="Lokaler Speicher für SQLite-Index (nur nötig, wenn DATABASE_URL leer ist; bei Unraid idealerweise auf Cache-Only oder PostgreSQL nutzen)" Type="Path" Display="always" Required="false" Mask="false">/mnt/user/appdata/nextcloud-ki-sorter</Config>
   <Config Name="AI Provider" Target="AI_PROVIDER" Default="gemini" Description="KI-Anbieter (gemini, ollama)" Type="Variable" Display="always" Required="true" Mask="false">gemini</Config>
   <Config Name="GEMINI_API_KEY" Target="GEMINI_API_KEY" Default="" Description="Dein Google Gemini API Key" Type="Variable" Display="always" Required="false" Mask="true"></Config>
   <Config Name="GEMINI_MODEL" Target="GEMINI_MODEL" Default="gemini-2.5-flash" Description="Google Gemini Modell (z.B. gemini-2.5-flash)" Type="Variable" Display="always" Required="false" Mask="false">gemini-2.5-flash</Config>
+  <Config Name="GEMINI_EMBEDDING_MODEL" Target="GEMINI_EMBEDDING_MODEL" Default="gemini-embedding-001" Description="Gemini Embedding-Modell für semantische Duplikatssuche" Type="Variable" Display="advanced" Required="false" Mask="false">gemini-embedding-001</Config>
   <Config Name="OLLAMA_BASE_URL" Target="OLLAMA_BASE_URL" Default="http://192.168.178.88:11434" Description="URL der lokalen Ollama Instanz" Type="Variable" Display="always" Required="false" Mask="false">http://192.168.178.88:11434</Config>
   <Config Name="OLLAMA_MODEL" Target="OLLAMA_MODEL" Default="qwen2.5:7b" Description="Ollama Modell (z.B. qwen2.5:7b)" Type="Variable" Display="always" Required="false" Mask="false">qwen2.5:7b</Config>
+  <Config Name="OLLAMA_EMBEDDING_MODEL" Target="OLLAMA_EMBEDDING_MODEL" Default="nomic-embed-text" Description="Ollama Embedding-Modell (z.B. nomic-embed-text)" Type="Variable" Display="advanced" Required="false" Mask="false">nomic-embed-text</Config>
   <Config Name="OLLAMA_API_KEY" Target="OLLAMA_API_KEY" Default="" Description="Optionaler Bearer Token für Ollama / Lokale KI Proxy" Type="Variable" Display="always" Required="false" Mask="true"></Config>
   <Config Name="NEXTCLOUD_URL" Target="NEXTCLOUD_URL" Default="https://nextcloud.example.com" Description="Vollständige URL deiner Nextcloud Instanz" Type="Variable" Display="always" Required="true" Mask="false">https://nextcloud.example.com</Config>
   <Config Name="NEXTCLOUD_USER" Target="NEXTCLOUD_USER" Default="hermes" Description="Nextcloud Benutzername" Type="Variable" Display="always" Required="true" Mask="false">hermes</Config>
   <Config Name="NEXTCLOUD_PASSWORD" Target="NEXTCLOUD_PASSWORD" Default="" Description="Nextcloud App-Passwort" Type="Variable" Display="always" Required="true" Mask="true"></Config>
   <Config Name="TARGET_ROOT_FOLDER" Target="TARGET_ROOT_FOLDER" Default="/Dokumente" Description="Ziel-Stammordner in Nextcloud" Type="Variable" Display="always" Required="true" Mask="false">/Dokumente</Config>
   <Config Name="INBOX_FOLDER" Target="INBOX_FOLDER" Default="/Posteingang" Description="Posteingangs-Ordner in Nextcloud" Type="Variable" Display="always" Required="true" Mask="false">/Posteingang</Config>
+  <Config Name="DATABASE_URL" Target="DATABASE_URL" Default="" Description="PostgreSQL Connection String (z.B. postgresql://ki_sorter:PASSWORT@postgres:5432/ki_sorter). Leer lassen für SQLite-Fallback." Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="REDIS_URL" Target="REDIS_URL" Default="" Description="Optionaler Redis Connection String (z.B. redis://redis:6379/0) für Webhook-Debounce und Ordner-Cache" Type="Variable" Display="always" Required="false" Mask="true"></Config>
+  <Config Name="ASYNC_PROCESSING" Target="ASYNC_PROCESSING" Default="true" Description="true = Webhook antwortet sofort und verarbeitet im Hintergrund; false = wartet synchron" Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="ENABLE_DUPLICATE_CHECK" Target="ENABLE_DUPLICATE_CHECK" Default="true" Description="4-Stufen-Duplikatserkennung aktivieren (true/false)" Type="Variable" Display="always" Required="false" Mask="false">true</Config>
+  <Config Name="DUPLICATE_ACTION" Target="DUPLICATE_ACTION" Default="move" Description="Aktion bei erkanntem Duplikat: move | skip | delete" Type="Variable" Display="always" Required="false" Mask="false">move</Config>
+  <Config Name="DUPLICATE_FOLDER" Target="DUPLICATE_FOLDER" Default="/Duplikate" Description="Zielordner in Nextcloud für erkannte Duplikate (bei DUPLICATE_ACTION=move)" Type="Variable" Display="always" Required="false" Mask="false">/Duplikate</Config>
+  <Config Name="ENABLE_EMBEDDING_SEARCH" Target="ENABLE_EMBEDDING_SEARCH" Default="true" Description="Semantische Embedding-Suche für verrauschte Zweitscans aktivieren (true/false)" Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
+  <Config Name="EMBEDDING_DIM" Target="EMBEDDING_DIM" Default="768" Description="Vektor-Dimension für Gemini Embeddings (Standard: 768)" Type="Variable" Display="advanced" Required="false" Mask="false">768</Config>
+  <Config Name="EMBEDDING_SIMILARITY_THRESHOLD" Target="EMBEDDING_SIMILARITY_THRESHOLD" Default="0.90" Description="Mindest-Cosine-Ähnlichkeit für Embedding-Kandidaten (0.0 bis 1.0)" Type="Variable" Display="advanced" Required="false" Mask="false">0.90</Config>
+  <Config Name="DUPLICATE_AI_VERIFY" Target="DUPLICATE_AI_VERIFY" Default="true" Description="Zusätzliche KI-Prüfung (Datum/Rechnungsnr./Betrag) bei Embedding-Kandidaten (true/false)" Type="Variable" Display="advanced" Required="false" Mask="false">true</Config>
   <Config Name="TELEGRAM_BOT_TOKEN" Target="TELEGRAM_BOT_TOKEN" Default="" Description="Optionaler Telegram Bot Token für Benachrichtigungen" Type="Variable" Display="always" Required="false" Mask="true"></Config>
   <Config Name="TELEGRAM_CHAT_ID" Target="TELEGRAM_CHAT_ID" Default="" Description="Optionaler Telegram Chat ID für Benachrichtigungen" Type="Variable" Display="always" Required="false" Mask="false"></Config>
 </Container>

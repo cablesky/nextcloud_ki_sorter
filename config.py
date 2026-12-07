@@ -35,6 +35,26 @@ class Config:
     AUTO_REORGANIZE_EXISTING: bool = os.getenv("AUTO_REORGANIZE_EXISTING", "true").lower() == "true"
     FOLDER_CACHE_TTL: int = int(os.getenv("FOLDER_CACHE_TTL", "60"))
 
+    # Datenbank & Cache (PostgreSQL empfohlen; SQLite als automatischer Fallback)
+    DATABASE_URL: str = os.getenv("DATABASE_URL", "").strip()
+    DUPLICATE_DB_PATH: str = os.getenv("DUPLICATE_DB_PATH", "/app/data/documents.db").strip()
+    REDIS_URL: str = os.getenv("REDIS_URL", "").strip()
+
+    # Webhook-Verarbeitung
+    ASYNC_PROCESSING: bool = os.getenv("ASYNC_PROCESSING", "true").lower() == "true"
+    INFLIGHT_LOCK_TTL: int = int(os.getenv("INFLIGHT_LOCK_TTL", "300"))
+
+    # Duplikatserkennung & Embeddings
+    ENABLE_DUPLICATE_CHECK: bool = os.getenv("ENABLE_DUPLICATE_CHECK", "true").lower() == "true"
+    DUPLICATE_ACTION: str = os.getenv("DUPLICATE_ACTION", "move").lower()  # move | skip | delete
+    DUPLICATE_FOLDER: str = os.getenv("DUPLICATE_FOLDER", "/Duplikate").strip() or "/Duplikate"
+    ENABLE_EMBEDDING_SEARCH: bool = os.getenv("ENABLE_EMBEDDING_SEARCH", "true").lower() == "true"
+    GEMINI_EMBEDDING_MODEL: str = os.getenv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001").strip()
+    OLLAMA_EMBEDDING_MODEL: str = os.getenv("OLLAMA_EMBEDDING_MODEL", "nomic-embed-text").strip()
+    EMBEDDING_DIM: int = int(os.getenv("EMBEDDING_DIM", "768"))
+    EMBEDDING_SIMILARITY_THRESHOLD: float = float(os.getenv("EMBEDDING_SIMILARITY_THRESHOLD", "0.90"))
+    DUPLICATE_AI_VERIFY: bool = os.getenv("DUPLICATE_AI_VERIFY", "true").lower() == "true"
+
     # Server settings
     HOST: str = os.getenv("HOST", "0.0.0.0")
     PORT: int = int(os.getenv("PORT", "8000"))
@@ -42,6 +62,13 @@ class Config:
     # Telegram Notification Settings
     TELEGRAM_BOT_TOKEN: str = os.getenv("TELEGRAM_BOT_TOKEN", "")
     TELEGRAM_CHAT_ID: str = os.getenv("TELEGRAM_CHAT_ID", "")
+
+    @classmethod
+    def get_active_embedding_model(cls) -> str:
+        """Gibt den aktiven Embedding-Modellnamen passend zum AI_PROVIDER zurück."""
+        if cls.AI_PROVIDER.lower() == "ollama":
+            return f"ollama:{cls.OLLAMA_EMBEDDING_MODEL}"
+        return f"gemini:{cls.GEMINI_EMBEDDING_MODEL}:{cls.EMBEDDING_DIM}"
 
     @classmethod
     def get_webdav_url(cls, user: str = None) -> str:
@@ -60,6 +87,9 @@ class Config:
                 errors.append("OLLAMA_BASE_URL ist für AI_PROVIDER=ollama nicht gesetzt.")
         else:
             errors.append(f"Unbekannter AI_PROVIDER '{cls.AI_PROVIDER}'. Erlaubte Werte: gemini, ollama.")
+
+        if cls.DUPLICATE_ACTION not in ("move", "skip", "delete"):
+            errors.append(f"Unbekannte DUPLICATE_ACTION '{cls.DUPLICATE_ACTION}'. Erlaubt: move, skip, delete.")
 
         if not cls.NEXTCLOUD_URL:
             errors.append("NEXTCLOUD_URL ist nicht gesetzt.")

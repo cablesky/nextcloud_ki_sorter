@@ -19,6 +19,9 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Kopiere Quellcode
 COPY . .
 
+# Verzeichnis für SQLite-Fallback anlegen
+RUN mkdir -p /app/data
+
 # Setze Environment-Variablen
 ENV PYTHONUNBUFFERED=1
 ENV PORT=8000
